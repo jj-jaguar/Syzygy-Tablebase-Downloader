@@ -1,12 +1,12 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 use syzygy_manager::catalog::{self, Generation, Kind, Mirror, Table};
 use syzygy_manager::jobs::{self, Job, Mode, ResultKind};
@@ -66,16 +66,20 @@ impl Proxy {
         let join = std::thread::spawn(move || {
             while !halt.load(Ordering::Acquire) {
                 match server.accept() {
-                    Ok((socket, _)) => {
-                        let outcome = Self::handle(socket, &files, &mut replies, &seen);
-                        if outcome.is_err() {
-                            break;
+                    Ok((socket, peer)) => {
+                        if let Err(error) = Self::handle(socket, &files, &mut replies, &seen) {
+                            // A reset or timeout belongs to this connection, not the listener.
+                            eprintln!("loopback HTTP fixture connection {peer}: {error}");
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(2))
                     }
-                    Err(_) => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => {
+                        eprintln!("loopback HTTP fixture accept: {error}");
+                        break;
+                    }
                 }
             }
         });
@@ -93,17 +97,25 @@ impl Proxy {
         schedule: &mut VecDeque<Reply>,
         seen: &Requests,
     ) -> std::io::Result<()> {
+        // Winsock can inherit nonblocking mode from the listener; Linux does not.
+        // This handler uses blocking reads with timeouts on either platform.
+        s.set_nonblocking(false)?;
         s.set_read_timeout(Some(Duration::from_secs(3)))?;
         s.set_write_timeout(Some(Duration::from_secs(3)))?;
         let mut headers = BufReader::new(&s);
         let mut line = String::new();
-        headers.read_line(&mut line)?;
+        if headers.read_line(&mut line)? == 0 {
+            return Ok(());
+        }
         let url = line.split_whitespace().nth(1).unwrap_or_default();
         let name = url.rsplit('/').next().unwrap_or("").to_owned();
         let mut range = None;
         loop {
             line.clear();
-            if headers.read_line(&mut line)? == 0 || line.trim().is_empty() {
+            if headers.read_line(&mut line)? == 0 {
+                return Ok(());
+            }
+            if line.trim().is_empty() {
                 break;
             }
             if let Some((header, value)) = line.trim().split_once(':')
@@ -208,6 +220,40 @@ fn output(output: Output, code: i32) -> String {
     );
     assert_eq!(output.status.code(), Some(code), "{text}");
     text
+}
+
+#[test]
+fn fixture_waits_for_request_on_nonblocking_accepted_socket() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (ready, accepted) = mpsc::sync_channel(0);
+    let worker = std::thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        // Recreate the accepted-socket mode seen on Windows even when running on Linux.
+        socket.set_nonblocking(true).unwrap();
+        ready.send(()).unwrap();
+        Proxy::handle(
+            socket,
+            &fixture(),
+            &mut VecDeque::new(),
+            &Requests::default(),
+        )
+    });
+    let mut client = TcpStream::connect_timeout(&address, Duration::from_secs(3)).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    accepted.recv_timeout(Duration::from_secs(3)).unwrap();
+    // TCP may connect before the client process writes a request; don't race the handler here.
+    std::thread::sleep(Duration::from_millis(100));
+    client.write_all(
+        b"GET http://tablebase.sesse.net/syzygy/3-4-5/KQvK.rtbw HTTP/1.1\r\nHost: tablebase.sesse.net\r\n\r\n",
+    ).unwrap();
+    let mut response = Vec::new();
+    client.read_to_end(&mut response).unwrap();
+    worker.join().unwrap().unwrap();
+    assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    assert!(response.ends_with(&fixture()["KQvK.rtbw"]));
 }
 
 #[test]
