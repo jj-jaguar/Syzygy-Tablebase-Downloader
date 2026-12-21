@@ -1,0 +1,198 @@
+name: Publish tested Python v1.1
+'on':
+  push:
+    branches: ['release/python-v1.1-publish']
+    paths: ['.github/workflows/publish-python-v1.1.yml']
+# No pull requests, workflow_run, tags, or automatic release from a candidate push.
+permissions: {}
+concurrency:
+  group: publish-syzygy-python-v1-1
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'jj-jaguar/Syzygy-Tablebase-Downloader' && github.ref == 'refs/heads/release/python-v1.1-publish'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Verify the tested Windows binary, stage, read back and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_PROMPT_DISABLED: '1'
+        shell: python
+        run: |
+          import hashlib
+          import io
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import tempfile
+          import zipfile
+
+          REPO = "jj-jaguar/Syzygy-Tablebase-Downloader"
+          REV = "a2ef580dc56a6f3fb5f7bbaa5c21268ddac1bf57"
+          BRANCH, WORKFLOW = "candidate/python-v1.1", ".github/workflows/python-validation.yml"
+          RUN, ATTEMPT = 50709132107, 1
+          WF_ID, JOB_ID, ART_ID = 461932210, 156475647908, 17399293166
+          ARCHIVE_SHA = "2cdf8f963d9c051690c242920ff4ae5fb43b739fde644304b057ffd8ea9fb1bd"
+          ARTIFACT = "syzygy-manager-v1.1-windows-x64-tested"
+          EXE, SUM, TAG = "syzygy-manager-v1.1.exe", "SHA256SUMS.txt", "v1.1"
+          TITLE = "Syzygy Tablebase Manager v1.1 (final Python release)"
+          NOTES = (
+              "Final Python release for standard 3–7-piece WDL and DTZ tables.\n\n"
+              "- Download new tables or resume a v1.0 library from Lichess or Sesse.\n"
+              "- Check exact sizes and SHA-256 against the bundled 3,022-file catalog before installing.\n"
+              "- Use the terminal menu or CLI for downloads and offline verification.\n\n"
+              "Windows: use the attached versioned executable. The executable inside the source archive is the old v1.0 binary. "
+              "Thanks to [piano-miles for PR #1](https://github.com/" + REPO + "/pull/1), including the smoothed ETA.\n\n"
+              f"Validated commit: `{REV}`\n\n"
+              f"[Validation run {RUN}, attempt {ATTEMPT}]"
+              f"(https://github.com/{REPO}/actions/runs/{RUN}/attempts/{ATTEMPT})."
+          )
+          LIMIT = 100 * 1024 * 1024
+
+          def require(test, reason):
+              if not test:
+                  raise SystemExit("Release stopped: " + reason)
+
+          def gh(*args, missing=False):
+              p = subprocess.run(["gh", *map(str, args)], capture_output=True)
+              if p.returncode:
+                  err = p.stderr.decode(errors="replace").strip()
+                  if missing and "(HTTP 404)" in err:
+                      return None
+                  raise SystemExit("GitHub request failed: " + err)
+              return p.stdout
+
+          def api(path, *args, missing=False):
+              raw = gh("api", "repos/" + REPO + "/" + path, *args, missing=missing)
+              return None if raw is None else json.loads(raw)
+
+          def binary(path):
+              return gh("api", "repos/" + REPO + "/" + path, "-H", "Accept: application/octet-stream")
+
+          def sha(data):
+              return hashlib.sha256(data).hexdigest()
+
+          def validate():
+              run = api(f"actions/runs/{RUN}")
+              require(run["id"] == RUN and run["run_attempt"] == ATTEMPT and
+                      run["repository"]["full_name"] == REPO and run["head_repository"]["full_name"] == REPO and
+                      run["head_sha"] == REV and run["head_branch"] == BRANCH and run["event"] == "push" and
+                      run["workflow_id"] == WF_ID and run["path"] in
+                      (WORKFLOW, WORKFLOW + "@" + BRANCH, WORKFLOW + "@refs/heads/" + BRANCH, WORKFLOW + "@" + REV) and
+                      run["name"] == "Python v1.1 validation" and
+                      run["status"] == "completed" and run["conclusion"] == "success",
+                      "candidate validation identity, attempt or conclusion did not match")
+              jobs = api(f"actions/runs/{RUN}/attempts/{ATTEMPT}/jobs?per_page=100")
+              pack = [j for j in jobs["jobs"] if j["name"] == "windows-executable"]
+              require(jobs["total_count"] == len(jobs["jobs"]) and len(pack) == 1 and
+                      pack[0]["id"] == JOB_ID and pack[0]["status"] == "completed" and pack[0]["conclusion"] == "success",
+                      "Windows packaging job did not succeed")
+              required = {"Test the actual Windows executable through the menu and CLI",
+                          "Verify the packaged executable against the real mirrors (KQvK only)",
+                          "Hash the artifact that passed", "Run actions/upload-artifact@v4"}
+              passed = {s["name"] for s in pack[0]["steps"]
+                        if s["status"] == "completed" and s["conclusion"] == "success"}
+              require(required <= passed, "not all required Windows executable checks passed")
+              listing = api(f"actions/runs/{RUN}/artifacts?per_page=100")
+              matches = [a for a in listing["artifacts"] if a["name"] == ARTIFACT]
+              require(listing["total_count"] == len(listing["artifacts"]) and len(matches) == 1,
+                      "tested artifact missing, duplicated or listing incomplete")
+              art = matches[0]
+              require(art["expired"] is False and 0 < art["size_in_bytes"] <= LIMIT and
+                      art["id"] == ART_ID, "invalid or expired artifact")
+              bound = art.get("workflow_run")
+              if bound is not None:
+                  require(bound["id"] == RUN and bound["head_sha"] == REV and bound["head_branch"] == BRANCH,
+                          "artifact provenance differs from the candidate")
+              # The Actions archive endpoint returns a redirect to this immutable artifact ID.
+              raw = gh("api", f"repos/{REPO}/actions/artifacts/{art['id']}/zip")
+              require(len(raw) <= LIMIT, "oversize artifact archive")
+              require(art["digest"] == "sha256:" + ARCHIVE_SHA and sha(raw) == ARCHIVE_SHA,
+                      "approved GitHub artifact archive digest mismatch")
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  require(sorted(z.namelist()) == sorted((EXE, SUM)), "unexpected archive members")
+                  require(0 < z.getinfo(EXE).file_size <= LIMIT and 0 < z.getinfo(SUM).file_size < 1024,
+                          "unexpected artifact member sizes")
+                  # Never execute the candidate, extract paths, or run its scripts with the release token.
+                  files = {name: z.read(name) for name in (EXE, SUM)}
+              expected = sha(files[EXE]).encode() + b"  " + EXE.encode()
+              require(files[EXE].startswith(b"MZ") and re.fullmatch(re.escape(expected) + rb"\r?\n?", files[SUM]),
+                      "executable format or packaged SHA256SUMS is wrong")
+              return files
+
+          def tag_target():
+              tag = api("git/ref/tags/" + TAG, missing=True)
+              if tag is not None:
+                  require(tag["ref"] == "refs/tags/" + TAG and tag["object"]["type"] == "commit" and
+                          tag["object"]["sha"] == REV, "pre-existing tag differs; it will not be moved")
+              return tag
+
+          def existing():
+              # The list includes drafts for this write-authorized token; a tag GET alone can miss them.
+              page, matches = 1, []
+              while True:
+                  batch = api(f"releases?per_page=100&page={page}")
+                  matches.extend(r for r in batch if r["tag_name"] == TAG)
+                  if len(batch) < 100:
+                      break
+                  page += 1
+              require(len(matches) <= 1, "conflicting releases found")
+              return matches[0] if matches else None
+
+          def verify(rel, files):
+              require(rel["tag_name"] == TAG and not rel["prerelease"], "unexpected release identity")
+              assets = rel["assets"]
+              require(len(assets) == 2 and {a["name"] for a in assets} == files.keys(),
+                      "release asset set differs; nothing will be replaced")
+              for a in assets:
+                  data = files[a["name"]]
+                  require(a["state"] == "uploaded" and a["size"] == len(data), "wrong release asset size/state")
+                  if a.get("digest"):
+                      require(a["digest"] == "sha256:" + sha(data), "wrong release asset digest")
+                  require(binary("releases/assets/" + str(a["id"])) == data, "release asset read-back mismatch")
+
+          def main():
+              require(os.environ["GITHUB_REPOSITORY"] == REPO and
+                      os.environ["GITHUB_REF"] == "refs/heads/release/python-v1.1-publish" and
+                      os.environ["GITHUB_EVENT_NAME"] == "push", "not the publication branch push")
+              files = validate()
+              tag, rel = tag_target(), existing()
+              if rel:
+                  require(tag is not None, "release exists without the approved tag")
+                  verify(rel, files)
+                  if not rel["draft"]:
+                      print("Already published; tag and both assets verified without changes.")
+                      return
+                  require(rel["author"]["login"] == "github-actions[bot]" and rel["name"] == TITLE and
+                          rel["body"].strip() == NOTES, "existing draft is not owned by this publication gate")
+              else:
+                  if tag is None:
+                      # Create only: no force updates or deletion, even on a conflicting concurrent change.
+                      api("git/refs", "--method", "POST", "-f", "ref=refs/tags/" + TAG, "-f", "sha=" + REV)
+                  require(tag_target() is not None, "exact candidate tag not present")
+                  with tempfile.TemporaryDirectory() as td:
+                      paths = [Path(td) / name for name in files]
+                      for p in paths:
+                          p.write_bytes(files[p.name])
+                      gh("release", "create", TAG, *paths, "--repo", REPO, "--draft", "--verify-tag",
+                         "--title", TITLE, "--notes", NOTES)
+                  rel = existing()
+                  require(rel and rel["draft"] and rel["name"] == TITLE and rel["body"].strip() == NOTES,
+                          "new release draft was not found or changed unexpectedly")
+                  verify(rel, files)
+              require(tag_target() is not None, "candidate tag disappeared before publication")
+              release = api(f"releases/{rel['id']}", "--method", "PATCH", "-F", "draft=false")
+              require(release["id"] == rel["id"] and not release["draft"] and tag_target() is not None,
+                      "publication not confirmed")
+              verify(release, files)
+              print("Published and verified:", release["html_url"])
+
+          if __name__ == "__main__":
+              main()
