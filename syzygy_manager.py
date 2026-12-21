@@ -4,6 +4,7 @@ import time
 import urllib.request
 import urllib.error
 import re
+import socket
 import platform
 import ctypes
 import shutil
@@ -20,8 +21,8 @@ GITHUB_URL = f"https://github.com/{GITHUB_REPO}"
 RAW_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/syzygy_manager.py"
 
 # Magic Bytes & Network
-WDL_MAGIC = b'\x71\xe8'
-DTZ_MAGIC = b'\xd7\x66'
+WDL_MAGIC = b'\x71\xe8\x23\x5d'
+DTZ_MAGIC = b'\xd7\x66\x0c\xa5'
 BUFFER_SIZE = 128 * 1024
 USER_AGENT = "SyzygyManager/1.0 (ChessDB)"
 TIMEOUT = 30
@@ -212,44 +213,86 @@ def get_server_files_generator(url, ext, deep_scan=False):
             else: raise NetworkError(f"Failed to fetch index from {url}")
     return
 
+def remote_size(url):
+    request = urllib.request.Request(url, method='HEAD')
+    request.add_header('User-Agent', USER_AGENT)
+    with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+        size = int(response.info().get('Content-Length', 0))
+    if size <= 0:
+        raise NetworkError("Mirror did not provide a valid file size.")
+    return size
+
+
+def table_magic(filepath):
+    return WDL_MAGIC if filepath.endswith('.rtbw') else DTZ_MAGIC
+
+
+def table_is_complete(filepath, expected_size):
+    if expected_size < len(table_magic(filepath)) or os.path.getsize(filepath) != expected_size:
+        return False
+    with open(filepath, 'rb') as f:
+        return f.read(4) == table_magic(filepath)
+
+
 def download_file(url, filepath):
-    resume_byte = 0
-    if os.path.exists(filepath): resume_byte = os.path.getsize(filepath)
     try:
-        req_head = urllib.request.Request(url, method='HEAD')
-        req_head.add_header('User-Agent', USER_AGENT)
-        with urllib.request.urlopen(req_head, timeout=TIMEOUT) as response:
-            total_size_online = int(response.info().get('Content-Length', 0))
-        if resume_byte == total_size_online and total_size_online > 0:
-            print(f"\r    {Colors.GREEN}[OK] Verified complete.{Colors.RESET}                                    ")
+        expected = remote_size(url)
+        resume_byte = os.path.getsize(filepath) if os.path.exists(filepath) else 0
+        if resume_byte == expected and table_is_complete(filepath, expected):
+            print(f"\r    {Colors.GREEN}[OK] Size and header match.{Colors.RESET}                 ")
             return STATUS_SKIPPED
-        if resume_byte > total_size_online:
-            print(f"\r    {Colors.RED}[FIX] Corruption detected. Deleting...{Colors.RESET}       ")
-            try: os.remove(filepath)
-            except: pass; resume_byte = 0
-            
+        if resume_byte >= expected:
+            resume_byte = 0
+        elif resume_byte:
+            with open(filepath, 'rb') as f:
+                prefix = f.read(min(resume_byte, 4))
+            if not table_magic(filepath).startswith(prefix):
+                resume_byte = 0
+
         with urllib.request.urlopen(create_request(url, resume_byte), timeout=TIMEOUT) as response:
             status = response.getcode()
-            if status == 206: mode = 'ab'; total_expected = resume_byte + int(response.info().get('Content-Length', 0))
-            elif status == 200: mode = 'wb'; resume_byte = 0; total_expected = int(response.info().get('Content-Length', 0))
-            else: return STATUS_FAILED
+            headers = response.info()
+            if status == 206:
+                expected_range = f"bytes {resume_byte}-{expected - 1}/{expected}"
+                if not resume_byte or headers.get('Content-Range') != expected_range:
+                    return STATUS_FAILED
+                mode = 'ab'
+            elif status == 200:
+                mode = 'wb'
+                resume_byte = 0
+            else:
+                return STATUS_FAILED
+            length = headers.get('Content-Length')
+            if length is not None and int(length) != expected - resume_byte:
+                return STATUS_FAILED
 
             with open(filepath, mode) as f:
                 downloaded = resume_byte
-                start_time = time.time(); last_up = 0
+                start_time = time.monotonic()
+                last_up = start_time - 1
                 while True:
                     chunk = response.read(BUFFER_SIZE)
-                    if not chunk: break
-                    f.write(chunk); downloaded += len(chunk); now = time.time()
+                    if not chunk:
+                        break
+                    if downloaded + len(chunk) > expected:
+                        return STATUS_FAILED
+                    f.write(chunk)
+                    downloaded += len(chunk)
+                    now = time.monotonic()
                     if now - last_up > 0.25:
-                        spd = (downloaded - resume_byte) / (now - start_time + 0.001)
-                        pct = (downloaded / total_expected * 100) if total_expected else 0
-                        sys.stdout.write(f"\r    Downloading... {pct:.1f}% @ {format_size(spd)}/s   ")
-                        sys.stdout.flush(); last_up = now
-                f.flush(); os.fsync(f.fileno())
-        print(f"\r    {Colors.GREEN}[OK] Download Complete.{Colors.RESET}                                      ")
+                        speed = (downloaded - resume_byte) / max(now - start_time, 0.001)
+                        sys.stdout.write(f"\r    Downloading... {downloaded / expected:.1%} @ {format_size(speed)}/s   ")
+                        sys.stdout.flush()
+                        last_up = now
+                f.flush()
+                os.fsync(f.fileno())
+        if not table_is_complete(filepath, expected):
+            return STATUS_FAILED
+        print(f"\r    {Colors.GREEN}[OK] Download Complete.{Colors.RESET}                              ")
         return STATUS_DOWNLOADED
-    except: return STATUS_FAILED
+    except Exception:
+        return STATUS_FAILED
+
 
 def get_config(pieces, mirror):
     is_deep = False; urls = ("", "")
@@ -289,17 +332,9 @@ def run_download(base_path, do_wdl, do_dtz, grp, mirror, context):
     print(f"{Colors.GREEN}    Index successfully retrieved: {len(queue)} files.{Colors.RESET}")
     print(f"\n{Colors.CYAN} 2. Processing (Smart Resume Active)...{Colors.RESET}")
 
-    count = len(queue); skipped = 0; downloaded = 0
+    count = len(queue); skipped = 0; downloaded = 0; failed = 0
     for i, (url, fpath) in enumerate(queue):
         fname = os.path.basename(fpath)
-        if os.path.exists(fpath):
-            if i + 1 < count:
-                if os.path.exists(queue[i+1][1]): 
-                    skipped += 1
-                    if skipped % 50 == 0: 
-                        sys.stdout.write(f"\r    Verifying existing files... [{skipped}/{count}] Valid.")
-                        sys.stdout.flush()
-                    continue 
         
         sys.stdout.write(f"\r{' '*60}\r")
         print(f"{Colors.YELLOW} [{i+1}/{count}] {fname}{Colors.RESET}")
@@ -311,11 +346,14 @@ def run_download(base_path, do_wdl, do_dtz, grp, mirror, context):
             elif status == STATUS_SKIPPED: skipped += 1; success = True; break
             print(f"{Colors.RED}    Connection failed. Retrying... ({attempt+1}/3){Colors.RESET}")
             time.sleep(2)
-        if not success: print(f"{Colors.RED}    [FAILED] Skipping file.{Colors.RESET}")
+        if not success:
+            failed += 1
+            print(f"{Colors.RED}    [FAILED] File not complete.{Colors.RESET}")
 
     print(f"\n{Colors.CYAN}--------------------------------------------------------{Colors.RESET}")
-    print(f" {Colors.WHITE}SESSION SUMMARY: Total {count} | {Colors.GREEN}Verified {skipped}{Colors.RESET} | {Colors.YELLOW}Downloaded {downloaded}{Colors.RESET}")
+    print(f" {Colors.WHITE}SESSION SUMMARY: Total {count} | {Colors.GREEN}Verified {skipped}{Colors.RESET} | {Colors.YELLOW}Downloaded {downloaded}{Colors.RESET} | Failed {failed}")
     print(f"{Colors.CYAN}--------------------------------------------------------{Colors.RESET}")
+    return failed
 
 def run_verify(target_path, check_wdl, check_dtz, mode_pieces, mirror, context):
     print_header("INTEGRITY CHECK", context)
@@ -324,7 +362,7 @@ def run_verify(target_path, check_wdl, check_dtz, mode_pieces, mirror, context):
         smart_input("\nPress Enter...", "", False); return
 
     print(f"{Colors.YELLOW} [1/3] Indexing server files...{Colors.RESET}")
-    server_set = set(); groups = []
+    server_files = {}; groups = []
     if 3 in mode_pieces: groups.append([3,4,5])
     if 6 in mode_pieces: groups.append([6])
     if 7 in mode_pieces: groups.append([7])
@@ -334,11 +372,12 @@ def run_verify(target_path, check_wdl, check_dtz, mode_pieces, mirror, context):
         sys.stdout.write(f"    Scanning {grp}-piece...")
         sys.stdout.flush()
         if check_wdl:
-            for _, f in get_server_files_generator(urls[0], '.rtbw', is_deep): server_set.add(f)
+            for url, f in get_server_files_generator(urls[0], '.rtbw', is_deep): server_files[f] = url
         if check_dtz:
-            for _, f in get_server_files_generator(urls[1], '.rtbz', is_deep): server_set.add(f)
+            for url, f in get_server_files_generator(urls[1], '.rtbz', is_deep): server_files[f] = url
         sys.stdout.write(f"\r{' '*30}\r")
     
+    server_set = set(server_files)
     if not server_set: raise NetworkError("Server index empty.")
     print(f"    {Colors.GREEN}Server Index: {len(server_set)} files known.{Colors.RESET}")
 
@@ -355,18 +394,25 @@ def run_verify(target_path, check_wdl, check_dtz, mode_pieces, mirror, context):
         if len(missing) > 5: print("     ... and others.")
     else: print(f"{Colors.GREEN}    File count matches.{Colors.RESET}")
 
-    print(f"\n{Colors.YELLOW} [3/3] Verifying file headers...{Colors.RESET}")
-    corrupt = 0; total = len(verify_list)
+    print(f"\n{Colors.YELLOW} [3/3] Checking file sizes and headers...{Colors.RESET}")
+    corrupt = 0; unchecked = 0; total = len(verify_list)
     for i, f in enumerate(verify_list):
         if i % 100 == 0: sys.stdout.write(f"\r    Progress: {int(i/total*100)}%")
+        name = os.path.basename(f)
         try:
-            with open(f, 'rb') as fd:
-                h = fd.read(4); valid = False
-                if f.endswith('.rtbw') and h.startswith(WDL_MAGIC): valid = True
-                if f.endswith('.rtbz') and h.startswith(DTZ_MAGIC): valid = True
-                if not valid: print(f"\n{Colors.RED}    [X] Corrupt: {os.path.basename(f)}{Colors.RESET}"); corrupt += 1
-        except: print(f"\n{Colors.RED}    [!] Read Error.{Colors.RESET}"); corrupt += 1
-    print("\r    Progress: 100%       ")
+            expected = remote_size(server_files[name])
+        except (OSError, ValueError, NetworkError):
+            print(f"\n{Colors.YELLOW}    [?] Could not verify remote size: {name}{Colors.RESET}")
+            unchecked += 1
+            continue
+        try:
+            valid = table_is_complete(f, expected)
+        except OSError:
+            valid = False
+        if not valid:
+            print(f"\n{Colors.RED}    [X] Size or header mismatch: {name}{Colors.RESET}")
+            corrupt += 1
+    print(f"\n    Verified: {total - corrupt - unchecked} | Missing: {len(missing)} | Invalid: {corrupt} | Unchecked: {unchecked}")
     print_donation_msg(); smart_input("\nPress Enter to return...", "", False)
 
 # --- MAIN MENU ---
@@ -451,8 +497,8 @@ def main():
             if slp == '1': prevent_sleep(); context['SLEEP PREVENTION'] = 'Active'
             else: context['SLEEP PREVENTION'] = 'Disabled'
 
-            for q in queues: run_download(path, do_w, do_d, q, mirror, context)
-            print(f"\n{Colors.GREEN}All Tasks Finished.{Colors.RESET}")
+            failed = sum(run_download(path, do_w, do_d, q, mirror, context) for q in queues)
+            print(f"\nFinished with {failed} failed file(s)." if failed else "\nAll downloads complete.")
             print_donation_msg(); smart_input("Press Enter to return...", "", False)
 
         except NetworkError as e:
