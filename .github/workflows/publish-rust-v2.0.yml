@@ -1,0 +1,319 @@
+name: Publish tested Rust v2.0
+'on':
+  push:
+    branches: ['release/rust-v2.0-publish']
+    paths: ['.github/workflows/publish-rust-v2.0.yml']
+# The candidate cannot trigger publication. No PR, tag, dispatch or workflow_run trigger.
+permissions: {}
+concurrency:
+  group: publish-syzygy-rust-v2-0
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'jj-jaguar/Syzygy-Tablebase-Downloader' && github.ref == 'refs/heads/release/rust-v2.0-publish'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Verify the tested Windows package, stage, read back and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_PROMPT_DISABLED: '1'
+        shell: python
+        run: |
+          import hashlib
+          import io
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import stat
+          import struct
+          import subprocess
+          import tempfile
+          import zipfile
+
+          REPO = "jj-jaguar/Syzygy-Tablebase-Downloader"
+          TAG = "v2.0"
+          RELEASE_BRANCH = "refs/heads/release/rust-v2.0-publish"
+          BRANCH, WORKFLOW = "candidate/rust-v2.0", ".github/workflows/rust-validation.yml"
+          REV = "ecc632279a6058c67be2ba9f15a2c7852d1d8c90"
+          RUN, ATTEMPT, WF_ID, ART_ID = map(int, ("50712407530", "1", "461946531", "17401003004"))
+          JOBS = {
+              "source (ubuntu-latest)": int("156485650503"),
+              "source (macos-latest)": int("156485650415"),
+              "source (windows-latest)": int("156485650158"),
+              "linux-desktop": int("156486703426"),
+              "windows-candidate": int("156487965162"),
+          }
+          SOURCE_STEPS = {"Run cargo +stable fmt --all -- --check",
+                          "Run cargo +stable test --locked --all-features",
+                          "Run cargo +stable clippy --locked --all-targets --all-features -- -D warnings"}
+          LINUX_STEPS = {"Test the actual native desktop on an X display",
+                         "Check both live mirrors for an example in each generation"}
+          WINDOWS_STEPS = {"Stage portable files (no install or elevation)", "Include dependency notices",
+                           "Validate the staged GUI executable in its actual native window",
+                           "Validate the staged CLI against both real mirrors",
+                           "Zip and hash the same binaries that were tested"}
+          ARCHIVE_SHA = "d500fcd9edf7b1a346f78199718b18ae90534b86b7c3c7550df6a8a434eb4a40"
+          PACKAGE, SUM = "Syzygy-Manager-v2.0-Windows-x64.zip", "SHA256SUMS.txt"
+          GUI, CLI = "Syzygy Manager.exe", "syzygy.exe"
+          CHECKSUMS = {PACKAGE: "5acf5dc93f5ee49bcde1eb3a9f0e9c9943dfcc31f51da549a7ea6325676a2ef5", GUI: "f7338b727d08e0e5c41c98885d27d7e043f1e9603e2907222a6989ba85af481e", CLI: "768a972d027be4fe7518592bbd53bde9a01016e15ff16a6f87c9080936076d46"}
+          ARTIFACT = "syzygy-manager-v2.0-windows-x64-tested"
+          LIM_ARCHIVE = 100 * 1024 * 1024
+          LIM_UNPACKED = 200 * 1024 * 1024
+          ROOT_REQUIRED = {GUI, CLI, SUM, "README.md", "LICENSE", "RELEASE-NOTES.md"}
+          NOTICE_REQUIRED = {"third-party/DEPENDENCIES.txt", "third-party/README.md", "third-party/FiraSans-OFL.txt"}
+          EXECUTABLE_SUFFIX = {".exe", ".dll", ".msi", ".bat", ".cmd", ".ps1", ".lnk", ".com", ".scr",
+                               ".cpl", ".vbs", ".js", ".jse", ".wsf", ".wsh", ".hta", ".reg", ".sys", ".ocx"}
+          TITLE = "Syzygy Tablebase Manager v2.0"
+          NOTES = (
+              "Syzygy Manager now has a native desktop app and a companion CLI, rewritten in Rust.\n\n"
+              "- Browse and filter all 3,022 standard 3–7-piece WDL and DTZ tables.\n"
+              "- See space requirements, speed and ETA. Pause, switch mirrors, resume, or retry failed files.\n"
+              "- Verify and repair existing libraries without replacing a table until its new data is verified.\n\n"
+              "**Windows x64:** unzip the portable package and run " + chr(96) + "Syzygy Manager.exe" + chr(96) +
+              ". For terminal use, run " + chr(96) + "syzygy.exe" + chr(96) + ". No Python installation is needed. "
+              "You can keep your existing tablebase folders and partial downloads.\n\n"
+              f"The [final Python release v1.1](https://github.com/{REPO}/releases/tag/v1.1) remains available. "
+              f"Thanks to [piano-miles for PR #1](https://github.com/{REPO}/pull/1).\n\n"
+              f"Validated commit: {REV}\n\n"
+              f"[Validation run {RUN}, attempt {ATTEMPT}](https://github.com/{REPO}/actions/runs/{RUN}/attempts/{ATTEMPT})."
+          )
+
+          def require(test, reason):
+              if not test:
+                  raise SystemExit("Release stopped: " + reason)
+
+          def gh(*args, missing=False):
+              p = subprocess.run(["gh", *map(str, args)], capture_output=True)
+              if p.returncode:
+                  err = p.stderr.decode(errors="replace").strip()
+                  if missing and "(HTTP 404)" in err:
+                      return None
+                  raise SystemExit("GitHub request failed: " + err)
+              return p.stdout
+
+          def api(path, *args, missing=False):
+              raw = gh("api", "repos/" + REPO + "/" + path, *args, missing=missing)
+              return None if raw is None else json.loads(raw)
+
+          def binary(path):
+              return gh("api", "repos/" + REPO + "/" + path, "-H", "Accept: application/octet-stream")
+
+          def sha(data):
+              return hashlib.sha256(data).hexdigest()
+
+          def validate_run():
+              run = api(f"actions/runs/{RUN}")
+              require(run["id"] == RUN and run["run_attempt"] == ATTEMPT and
+                      run["repository"]["full_name"] == REPO and run["head_repository"]["full_name"] == REPO and
+                      run["head_sha"] == REV and run["head_branch"] == BRANCH and run["event"] == "push" and
+                      run["workflow_id"] == WF_ID and run["path"] in
+                      (WORKFLOW, WORKFLOW + "@" + BRANCH, WORKFLOW + "@refs/heads/" + BRANCH, WORKFLOW + "@" + REV) and
+                      run["name"] == "Rust v2.0 validation" and
+                      run["status"] == "completed" and run["conclusion"] == "success",
+                      "candidate validation identity, attempt or conclusion did not match")
+              reply = api(f"actions/runs/{RUN}/attempts/{ATTEMPT}/jobs?per_page=100")
+              jobs = reply["jobs"]
+              require(reply["total_count"] == len(jobs) == len(JOBS) and
+                      {j["name"]: j["id"] for j in jobs} == JOBS,
+                      "the pinned Windows, Linux GUI and three source jobs were not all found")
+              for j in jobs:
+                  name = j["name"]
+                  require(j["status"] == "completed" and j["conclusion"] == "success", name + " did not succeed")
+                  passed = {s["name"] for s in j["steps"]
+                            if s["status"] == "completed" and s["conclusion"] == "success"}
+                  needed = (LINUX_STEPS if name == "linux-desktop" else
+                            WINDOWS_STEPS if name == "windows-candidate" else SOURCE_STEPS)
+                  require(needed <= passed, name + " is missing a required validation step")
+                  if name == "windows-candidate":
+                      uploads = [s for s in j["steps"] if s["name"] == "Run actions/upload-artifact@v4"]
+                      require(len(uploads) == 2 and
+                              all(s["status"] == "completed" and s["conclusion"] == "success" for s in uploads),
+                              "Windows evidence and candidate artifacts were not both created")
+
+          def get_artifact():
+              listing = api(f"actions/runs/{RUN}/artifacts?per_page=100")
+              matches = [a for a in listing["artifacts"] if a["name"] == ARTIFACT]
+              require(listing["total_count"] == len(listing["artifacts"]) and len(matches) == 1,
+                      "tested artifact missing, duplicated or listing incomplete")
+              art = matches[0]
+              require(art["id"] == ART_ID and art["expired"] is False and
+                      0 < art["size_in_bytes"] <= LIM_ARCHIVE and art["digest"] == "sha256:" + ARCHIVE_SHA,
+                      "the artifact ID, approved digest, size or expiry did not match")
+              bound = art.get("workflow_run") or {}
+              require(bound.get("id") == RUN and bound.get("head_sha") == REV and
+                      bound.get("head_branch") == BRANCH and
+                      isinstance(bound.get("repository_id"), int) and
+                      bound.get("head_repository_id") == bound["repository_id"],
+                      "artifact provenance differs from the candidate")
+              raw = gh("api", f"repos/{REPO}/actions/artifacts/{ART_ID}/zip")
+              require(len(raw) <= LIM_ARCHIVE and sha(raw) == ARCHIVE_SHA,
+                      "approved GitHub artifact archive digest mismatch")
+              return raw
+
+          def index_zip(z, limit):
+              files, seen = {}, set()
+              members = z.infolist()
+              require(len(members) <= 3000 and sum(f.file_size for f in members) <= limit,
+                      "package has too many members or exceeds the unpacked size limit")
+              for f in members:
+                  # Windows-created archives can use native separators. Normalize for validation only.
+                  name = f.orig_filename.replace("\\", "/")
+                  is_directory = name.endswith("/")
+                  parts = name.rstrip("/").split("/")
+                  require(all(p and p not in (".", "..") and not p.endswith((" ", ".")) and
+                              not any(ord(c) < 32 or c in ':*?"<>|' for c in p) for p in parts) and
+                          stat.S_IFMT(f.external_attr >> 16) != stat.S_IFLNK and not (f.flag_bits & 1),
+                          "unsafe or ambiguous ZIP member")
+                  key = "/".join(parts).casefold()
+                  require(key not in seen, "duplicate ZIP member")
+                  seen.add(key)
+                  if is_directory:
+                      require(f.file_size == 0 and parts[0] == "third-party", "unexpected ZIP directory")
+                  else:
+                      files["/".join(parts)] = f
+              file_keys = {name.casefold() for name in files}
+              for key in seen:
+                  parts = key.split("/")
+                  require(not any("/".join(parts[:i]) in file_keys for i in range(1, len(parts))),
+                          "ZIP directory conflicts with a file")
+              return files
+
+          def check_sums(raw, expected):
+              require(len(raw) < 1024, "SHA256SUMS.txt exceeds its expected length")
+              entries = {}
+              for line in raw.splitlines():
+                  m = re.fullmatch(rb"([0-9a-f]{64})  ([ -~]+)", line)
+                  require(m is not None, "malformed SHA256SUMS.txt")
+                  digest, name = (x.decode("ascii") for x in m.groups())
+                  require(name not in entries, "duplicate checksum entry")
+                  entries[name] = digest
+              require(entries == expected, "checksum file differs from approved bytes and names")
+
+          def x64_pe(data, subsystem):
+              if len(data) < 64 or data[:2] != b"MZ":
+                  return False
+              p = struct.unpack_from("<I", data, 0x3c)[0]
+              return (p >= 64 and p + 94 <= len(data) and data[p:p + 4] == b"PE\0\0" and
+                      struct.unpack_from("<H", data, p + 4)[0] == 0x8664 and
+                      struct.unpack_from("<H", data, p + 20)[0] >= 70 and
+                      struct.unpack_from("<H", data, p + 22)[0] & 0x02 != 0 and
+                      struct.unpack_from("<H", data, p + 24)[0] == 0x020b and
+                      struct.unpack_from("<H", data, p + 92)[0] == subsystem)
+
+          def validate_package(raw):
+              # No paths are extracted and no binaries are executed with a write-capable token.
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  outer = index_zip(z, LIM_ARCHIVE)
+                  require(len(z.infolist()) == 2 and outer.keys() == {PACKAGE, SUM} and
+                          0 < outer[SUM].file_size < 1024 and outer[PACKAGE].file_size > 0,
+                          "unexpected artifact members")
+                  files = {name: z.read(outer[name]) for name in (PACKAGE, SUM)}
+              require(sha(files[PACKAGE]) == CHECKSUMS[PACKAGE], "portable ZIP does not match the approved digest")
+              check_sums(files[SUM], {PACKAGE: CHECKSUMS[PACKAGE]})
+              with zipfile.ZipFile(io.BytesIO(files[PACKAGE])) as z:
+                  inner = index_zip(z, LIM_UNPACKED)
+                  require({name for name in inner if "/" not in name} == ROOT_REQUIRED and
+                          NOTICE_REQUIRED <= inner.keys() and
+                          all(name in ROOT_REQUIRED or (name.startswith("third-party/") and
+                              Path(name).suffix.lower() not in EXECUTABLE_SUFFIX) for name in inner),
+                          "portable archive is missing required files or has unapproved members")
+                  require(0 < inner[SUM].file_size < 1024 and
+                          all(inner[name].file_size > 0 for name in ROOT_REQUIRED | NOTICE_REQUIRED),
+                          "portable checksums, docs or required notices are empty or malformed")
+                  check_sums(z.read(inner[SUM]), {name: CHECKSUMS[name] for name in (GUI, CLI)})
+                  for name, subsystem in ((GUI, 2), (CLI, 3)):
+                      exe = z.read(inner[name])
+                      require(sha(exe) == CHECKSUMS[name] and x64_pe(exe, subsystem),
+                              name + " does not match its approved SHA-256 or Windows x64 format")
+                  require(z.testzip() is None, "portable ZIP member failed CRC verification")
+              return files
+
+          def tag_target():
+              tag = api("git/ref/tags/" + TAG, missing=True)
+              if tag is not None:
+                  require(tag["ref"] == "refs/tags/" + TAG and tag["object"]["type"] == "commit" and
+                          tag["object"]["sha"] == REV, "pre-existing tag differs; it will not be moved")
+              return tag
+
+          def existing():
+              # The release list includes drafts for this write-authorized token.
+              page, matches = 1, []
+              while True:
+                  batch = api(f"releases?per_page=100&page={page}")
+                  matches.extend(r for r in batch if r["tag_name"] == TAG)
+                  if len(batch) < 100:
+                      break
+                  page += 1
+              require(len(matches) <= 1, "conflicting releases found")
+              return matches[0] if matches else None
+
+          def require_v11():
+              old = api("releases/tags/v1.1", missing=True)
+              require(old and old["tag_name"] == "v1.1" and not old["draft"] and not old["prerelease"],
+                      "v1.1 must already be published as a stable release")
+
+          def verify(rel, files):
+              require(rel["tag_name"] == TAG and not rel["prerelease"], "unexpected release identity")
+              assets = rel["assets"]
+              require(len(assets) == 2 and {a["name"] for a in assets} == files.keys() and
+                      len({a["id"] for a in assets}) == 2,
+                      "release asset set differs; nothing will be replaced")
+              for a in assets:
+                  data = files[a["name"]]
+                  require(a["state"] == "uploaded" and a["size"] == len(data), "wrong release asset size/state")
+                  if a.get("digest"):
+                      require(a["digest"] == "sha256:" + sha(data), "wrong release asset digest")
+                  require(binary("releases/assets/" + str(a["id"])) == data, "release asset read-back mismatch")
+
+          def our_draft(rel):
+              return (rel["draft"] and rel["author"]["login"] == "github-actions[bot]" and
+                      rel["name"] == TITLE and rel["body"].strip() == NOTES)
+
+          def main():
+              require(os.environ["GITHUB_REPOSITORY"] == REPO and os.environ["GITHUB_REF"] == RELEASE_BRANCH and
+                      os.environ["GITHUB_EVENT_NAME"] == "push", "not the publication branch push")
+              require(re.fullmatch(r"[a-f0-9]{40}", REV) and
+                      all(re.fullmatch(r"[a-f0-9]{64}", s) for s in [ARCHIVE_SHA, *CHECKSUMS.values()]) and
+                      all(i > 0 for i in [RUN, ATTEMPT, WF_ID, ART_ID, *JOBS.values()]),
+                      "the release gate was not rendered with approved immutable inputs")
+              require_v11()
+              validate_run()
+              files = validate_package(get_artifact())
+              tag, rel = tag_target(), existing()
+              if rel:
+                  require(tag is not None, "release exists without the approved tag")
+                  verify(rel, files)
+                  if not rel["draft"]:
+                      print("Already published; tag and both assets verified without changes.")
+                      return
+                  require(our_draft(rel), "existing draft is not owned by this publication gate")
+              else:
+                  if tag is None:
+                      # Create only: no force updates or deletion.
+                      api("git/refs", "--method", "POST", "-f", "ref=refs/tags/" + TAG, "-f", "sha=" + REV)
+                  require(tag_target() is not None, "exact candidate tag not present")
+                  with tempfile.TemporaryDirectory() as td:
+                      paths = [Path(td) / name for name in files]
+                      for p in paths:
+                          p.write_bytes(files[p.name])
+                      gh("release", "create", TAG, *paths, "--repo", REPO, "--draft", "--verify-tag",
+                         "--target", REV, "--title", TITLE, "--notes", NOTES)
+                  rel = existing()
+                  require(rel and our_draft(rel), "new release draft was not found or changed unexpectedly")
+                  verify(rel, files)
+              require_v11()
+              require(tag_target() is not None, "candidate tag disappeared before publication")
+              release = api(f"releases/{rel['id']}", "--method", "PATCH", "-F", "draft=false")
+              require(release["id"] == rel["id"] and not release["draft"] and tag_target() is not None,
+                      "publication not confirmed")
+              verify(release, files)
+              print("Published and verified:", release["html_url"])
+
+          if __name__ == "__main__":
+              main()
