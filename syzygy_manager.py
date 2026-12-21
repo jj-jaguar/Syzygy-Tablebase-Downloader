@@ -1,515 +1,367 @@
-import os
-import sys
-import time
-import urllib.request
-import urllib.error
-import re
-import socket
-import platform
+"""Syzygy Manager v1.1: interactive console and scriptable CLI."""
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager
 import ctypes
+import json
+import os
+from pathlib import Path
+import platform
+import re
 import shutil
-import traceback
 import subprocess
-import threading  # <--- NEW IMPORT
+import sys
+import threading
+import urllib.request
 
-# --- CONFIGURATION & CONSTANTS ---
-PROGRAM_NAME = "SYZYGY MANAGER"
-AUTHOR = "BY JJ_JAGUAR"
-VERSION = "1.0"
-GITHUB_REPO = "jj-jaguar/Syzygy-Tablebase-Downloader"
-GITHUB_URL = f"https://github.com/{GITHUB_REPO}"
-RAW_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/syzygy_manager.py"
+from syzygy_core import (
+    GROUPS, KINDS, VERSION, ManagerError, fetch, library_lock, load_catalog,
+    select, space, verify,
+)
 
-# Magic Bytes & Network
-WDL_MAGIC = b'\x71\xe8\x23\x5d'
-DTZ_MAGIC = b'\xd7\x66\x0c\xa5'
-BUFFER_SIZE = 128 * 1024
-USER_AGENT = "SyzygyManager/1.0 (ChessDB)"
-TIMEOUT = 30
+REPO = "jj-jaguar/Syzygy-Tablebase-Downloader"
+PROJECT = "https://github.com/" + REPO
+NEW_VERSION = None
+DONATIONS = (
+    ("Bitcoin (BTC)", "Bitcoin / BTC", "12hpLsgfXGPoFjVf1oWsbjUMPiVaSavdTi"),
+    ("Ethereum (ETH)", "ERC20", "0x11ddf9da829559a2451237fc640d245883ea2793"),
+    ("USDT (Tether)", "TRC20 / Tron Only", "TB37wTAiKme7CygZsgebhqo4P8xuwkPgpC"),
+)
 
-# Status Codes
-STATUS_FAILED = 0
-STATUS_DOWNLOADED = 1
-STATUS_SKIPPED = 2
 
-# Global Variable for Update Status
-NEW_UPDATE_VERSION = None
+class Back(Exception):
+    pass
 
-# Size Estimates
-GB = 1024 ** 3
-TB = 1024 ** 4
-ESTIMATED_SIZES = {
-    '1': 1.2 * GB, '2': 150 * GB, '3': 17.1 * TB, '4': 17.3 * TB
-}
 
-# --- CROSS-PLATFORM COLORS ---
-os.system("") 
+class Donate(Exception):
+    pass
 
-class Colors:
-    HEADER = '\033[95m'; BLUE = '\033[94m'; CYAN = '\033[96m'
-    GREEN = '\033[92m'; YELLOW = '\033[93m'; RED = '\033[91m'
-    RESET = '\033[0m'; BOLD = '\033[1m'; WHITE = '\033[97m'; GREY = '\033[90m'
 
-class BackException(Exception): pass
-class DonateException(Exception): pass
-class CleanExit(Exception): pass
-class NetworkError(Exception): pass
+class Quit(Exception):
+    pass
 
-# --- UI HELPERS ---
-def clear_screen():
-    os.system('cls' if os.name == 'nt' else 'clear')
 
-def set_terminal_title(title):
-    if os.name == 'nt': os.system(f'title {title}')
-    else: sys.stdout.write(f"\x1b]2;{title}\x07")
+def tty():
+    return sys.stdout.isatty() and os.environ.get("TERM") != "dumb"
 
-def format_size(size_bytes):
-    if size_bytes == 0: return "0B"
-    size_name = ("B", "KB", "MB", "GB", "TB", "PB")
-    i = 0
-    while size_bytes >= 1024 and i < len(size_name) - 1:
-        size_bytes /= 1024; i += 1
-    return f"{round(size_bytes, 2)} {size_name[i]}"
 
-def print_header(subtitle="", context=None):
-    clear_screen()
-    print(f"{Colors.CYAN}========================================================")
-    print(f"{Colors.BOLD}{Colors.WHITE} {PROGRAM_NAME} {VERSION} {Colors.YELLOW}{AUTHOR}{Colors.RESET}")
-    print(f"{Colors.CYAN}========================================================")
-    print(f"{Colors.GREY} Official Project: {GITHUB_URL}{Colors.RESET}")
-    
-    if context:
-        print(f"{Colors.CYAN}========================================================{Colors.RESET}")
-        for key, value in context.items():
-            print(f" {Colors.YELLOW}{key}:{Colors.RESET} {value}")
-            
-    print(f"{Colors.CYAN}========================================================")
-    if subtitle:
-        print(f"{Colors.GREEN} {subtitle}")
-        print(f"{Colors.CYAN}========================================================")
-    print(f"{Colors.RESET}")
+def color(text, code):
+    return f"\033[{code}m{text}\033[0m" if tty() and "NO_COLOR" not in os.environ else text
 
-# --- BACKGROUND UPDATE CHECKER ---
-def check_for_updates_thread():
-    """
-    Runs in background. Updates the global variable if a new version is found.
-    """
-    global NEW_UPDATE_VERSION
+
+def header(title, context=()):
+    if tty():
+        print("\033[2J\033[H", end="")
+    print(color(f"SYZYGY MANAGER {VERSION}  |  BY JJ_JAGUAR", "96;1"))
+    print(f"{PROJECT}\n")
+    for line in context:
+        print("  " + line)
+    print(color(title, "92;1"))
+
+
+def prompt(label, default="", *, special=True):
     try:
-        req = urllib.request.Request(RAW_URL)
-        req.add_header('User-Agent', USER_AGENT)
-        # Timeout is 5s, but since it's a background thread, it won't block the UI
-        with urllib.request.urlopen(req, timeout=5) as response:
-            content = response.read().decode('utf-8')
-            match = re.search(r'VERSION\s*=\s*"([^"]+)"', content)
-            if match:
-                latest_version = match.group(1)
-                if latest_version != VERSION:
-                    NEW_UPDATE_VERSION = latest_version
-    except:
+        value = input(label).strip()
+    except EOFError:
+        raise Quit() from None
+    if value.lower() == "q":
+        raise Quit()
+    if special:
+        if value.lower() == "b":
+            raise Back()
+        if value.lower() == "d":
+            raise Donate()
+    return value or default
+
+
+def choose(title, options, context=()):
+    header(title, context)
+    for i, label in enumerate(options, 1):
+        print(f"  [{i}] {label}")
+    print("  [Enter] first option   [B] Back   [D] Donate   [Q] Quit")
+    while True:
+        value = prompt("Choice: ", "1")
+        if value in [str(i) for i in range(1, len(options) + 1)]:
+            return int(value) - 1
+        print("Choose a listed number.")
+
+
+def donation():
+    header("SUPPORT THE PROJECT")
+    for coin, network, address in DONATIONS:
+        print(f"  {coin} ({network}): {address}")
+    print("Check the network before sending.")
+    try:
+        prompt("Press Enter or B to return: ")
+    except (Back, Donate):
         pass
 
-def prevent_sleep():
-    system_platform = platform.system()
+
+def format_size(n):
+    v = float(n)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB", "PiB"):
+        if v < 1024 or unit == "PiB":
+            return f"{v:.2f} {unit}" if unit != "B" else f"{int(v)} B"
+        v /= 1024
+
+
+def format_eta(seconds):
+    if seconds is None:
+        return "calculating..."
+    h, rem = divmod(round(seconds), 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d} remaining"
+
+
+def show_progress(done, total, speed, eta):
+    if tty():
+        rate = format_size(speed) + "/s" if speed else "calculating speed"
+        print(f"\r    {done / total:6.1%}   {rate}   {format_eta(eta)}   ", end="", flush=True)
+
+
+def show_hashing(name, done, total):
+    if tty():
+        print(f"\r    Checking SHA-256: {name}  {done / total:6.1%}       ",
+              end="\n" if done == total else "", flush=True)
+
+
+def numeric_version(tag):
+    m = re.fullmatch(r"[vV]?(\d+(?:\.\d+){0,2})", tag or "")
+    if not m:
+        return ()
+    values = tuple(map(int, m.group(1).split(".")))
+    return values + (0,) * (3 - len(values))
+
+
+def check_updates():
+    global NEW_VERSION
     try:
-        if system_platform == 'Windows':
-            ctypes.windll.kernel32.SetThreadExecutionState(0x80000003); return True
-        elif system_platform == 'Darwin': 
-            subprocess.Popen(['caffeinate', '-i', '-w', str(os.getpid())]); return True
-        elif hasattr(sys, 'getandroidapilevel'): 
-            os.system('termux-wake-lock'); return True
-    except: pass
-    return False
+        request = urllib.request.Request(
+            "https://api.github.com/repos/" + REPO + "/releases/latest",
+            headers={"Accept": "application/vnd.github+json", "User-Agent": "SyzygyManager/" + VERSION},
+        )
+        with urllib.request.urlopen(request, timeout=4) as response:
+            data = json.loads(response.read(65536))
+        tag = data.get("tag_name")
+        if not data.get("prerelease") and not data.get("draft") and numeric_version(tag) > numeric_version(VERSION):
+            NEW_VERSION = tag
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass  # Optional notification; never executes or downloads an update.
 
-def smart_input(prompt, default="1", allow_back=True):
-    sys.stdout.write(prompt)
-    sys.stdout.flush()
-    try: value = sys.stdin.readline().strip()
-    except (KeyboardInterrupt, EOFError): raise CleanExit()
-    
-    if not value: return default
-    if value.lower() == 'q': raise CleanExit()
-    if value.lower() == 'd': raise DonateException()
-    if allow_back and value.lower() == 'b': raise BackException()
-    return value
 
-def get_valid_input(prompt, valid_choices, default, allow_back=True):
-    while True:
-        val = smart_input(prompt, default, allow_back)
-        if val in valid_choices: return val
-        print(f"{Colors.RED} Invalid option. Allowed: {', '.join(valid_choices)}{Colors.RESET}")
-
-# --- DONATE ---
-def show_donate():
-    print_header("SUPPORT THE PROJECT")
-    print(f"{Colors.YELLOW} Thank you for using Syzygy Manager!{Colors.RESET}\n")
-    print(f"{Colors.GREEN} Bitcoin (BTC) {Colors.GREY}[Network: Bitcoin / BTC]{Colors.RESET}")
-    print(f"{Colors.WHITE} 12hpLsgfXGPoFjVf1oWsbjUMPiVaSavdTi{Colors.RESET}\n")
-    print(f"{Colors.GREEN} Ethereum (ETH) {Colors.GREY}[Network: ERC20]{Colors.RESET}")
-    print(f"{Colors.WHITE} 0x11ddf9da829559a2451237fc640d245883ea2793{Colors.RESET}\n")
-    print(f"{Colors.GREEN} USDT (Tether) {Colors.GREY}[Network: TRC20 / Tron Only]{Colors.RESET}")
-    print(f"{Colors.WHITE} TB37wTAiKme7CygZsgebhqo4P8xuwkPgpC{Colors.RESET}\n")
-    try: smart_input("\n Press Enter or B to return... ", "", True)
-    except (BackException, CleanExit, DonateException): return
-
-def print_donation_msg():
-    print(f"\n{Colors.CYAN}--------------------------------------------------------")
-    print(f"{Colors.YELLOW} Enjoying the tool? Consider supporting the project! {Colors.RESET}")
-    print(f" Press {Colors.BOLD}[D]{Colors.RESET} at any menu to see donation details.")
-    print(f"{Colors.CYAN}--------------------------------------------------------{Colors.RESET}")
-
-# --- CORE LOGIC ---
-def check_disk_space(path, selection_key, type_key):
-    required = ESTIMATED_SIZES.get(selection_key, 0)
-    if type_key in ['2', '3']: required /= 2 
-    check_path = os.path.abspath(path if path else ".")
-    while not os.path.exists(check_path):
-        parent = os.path.dirname(check_path)
-        if parent == check_path: break 
-        check_path = parent
+@contextmanager
+def keep_awake(requested):
+    if not requested:
+        yield "disabled"
+        return
+    release = None
     try:
-        _, _, free = shutil.disk_usage(check_path)
-        if free < required:
-            print(f"\n{Colors.RED}========================================{Colors.RESET}")
-            print(f"{Colors.RED} [!] WARNING: LOW DISK SPACE{Colors.RESET}")
-            print(f" Target Drive:  {check_path}")
-            print(f" Free Space:    {format_size(free)}")
-            print(f" Est. Need:     ~{format_size(required)}")
-            print(f" Deficit:       {Colors.RED}-{format_size(required - free)}{Colors.RESET}")
-            if smart_input(f"{Colors.YELLOW} Continue anyway? (y/n): {Colors.RESET}", "n", False).lower() != 'y': 
-                raise BackException()
-    except OSError: pass
-
-def create_request(url, start_byte=0):
-    req = urllib.request.Request(url)
-    req.add_header('User-Agent', USER_AGENT)
-    if start_byte > 0: req.add_header('Range', f'bytes={start_byte}-')
-    return req
-
-def get_server_files_generator(url, ext, deep_scan=False):
-    max_retries = 3
-    for attempt in range(max_retries):
-        try:
-            with urllib.request.urlopen(create_request(url), timeout=TIMEOUT) as r:
-                html = r.read().decode('utf-8')
-            if deep_scan:
-                subdirs = sorted(list(set(re.findall(r'href="([^"/]+)/"', html))))
-                subdirs = [d for d in subdirs if not d.startswith('.') and "Parent" not in d]
-                for d in subdirs:
-                    subdir_url = url + d + "/"
-                    try:
-                        with urllib.request.urlopen(create_request(subdir_url), timeout=10) as sr:
-                            sub_html = sr.read().decode('utf-8')
-                            files = sorted(list(set(re.findall(f'href="([^"]+{ext})"', sub_html))))
-                            for f in files: yield (subdir_url + f, f)
-                    except: pass 
-                return
-            else:
-                files = sorted(list(set(re.findall(f'href="([^"]+{ext})"', html))))
-                for f in files: yield (url + f, f)
-                return
-        except (urllib.error.URLError, socket.timeout):
-            if attempt < max_retries - 1: time.sleep(1 + attempt)
-            else: raise NetworkError(f"Failed to fetch index from {url}")
-    return
-
-def remote_size(url):
-    request = urllib.request.Request(url, method='HEAD')
-    request.add_header('User-Agent', USER_AGENT)
-    with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
-        size = int(response.info().get('Content-Length', 0))
-    if size <= 0:
-        raise NetworkError("Mirror did not provide a valid file size.")
-    return size
-
-
-def table_magic(filepath):
-    return WDL_MAGIC if filepath.endswith('.rtbw') else DTZ_MAGIC
-
-
-def table_is_complete(filepath, expected_size):
-    if expected_size < len(table_magic(filepath)) or os.path.getsize(filepath) != expected_size:
-        return False
-    with open(filepath, 'rb') as f:
-        return f.read(4) == table_magic(filepath)
-
-
-def download_file(url, filepath):
+        if platform.system() == "Windows":
+            api = ctypes.windll.kernel32.SetThreadExecutionState
+            if api(0x80000001):  # ES_CONTINUOUS | ES_SYSTEM_REQUIRED (display may sleep)
+                release = lambda: api(0x80000000)
+        elif platform.system() == "Darwin":
+            # Parent-PID binding also ends the inhibitor if this manager is killed.
+            proc = subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())])
+            def stop_caffeinate():
+                proc.terminate()
+                proc.wait(timeout=5)
+            if proc.poll() is None:
+                release = stop_caffeinate
+        elif (hasattr(sys, "getandroidapilevel") or "TERMUX_VERSION" in os.environ) and (
+            shutil.which("termux-wake-lock") and shutil.which("termux-wake-unlock")
+        ):
+            if subprocess.run(["termux-wake-lock"], check=False).returncode == 0:
+                release = lambda: subprocess.run(["termux-wake-unlock"], check=False)
+    except (AttributeError, OSError, subprocess.SubprocessError):
+        pass
     try:
-        expected = remote_size(url)
-        resume_byte = os.path.getsize(filepath) if os.path.exists(filepath) else 0
-        if resume_byte == expected and table_is_complete(filepath, expected):
-            print(f"\r    {Colors.GREEN}[OK] Size and header match.{Colors.RESET}                 ")
-            return STATUS_SKIPPED
-        if resume_byte >= expected:
-            resume_byte = 0
-        elif resume_byte:
-            with open(filepath, 'rb') as f:
-                prefix = f.read(min(resume_byte, 4))
-            if not table_magic(filepath).startswith(prefix):
-                resume_byte = 0
+        yield "active" if release else "not available on this device"
+    finally:
+        if release:
+            try:
+                release()
+            except (OSError, subprocess.SubprocessError) as e:
+                print(f"Could not release sleep prevention: {e}", file=sys.stderr)
 
-        with urllib.request.urlopen(create_request(url, resume_byte), timeout=TIMEOUT) as response:
-            status = response.getcode()
-            headers = response.info()
-            if status == 206:
-                expected_range = f"bytes {resume_byte}-{expected - 1}/{expected}"
-                if not resume_byte or headers.get('Content-Range') != expected_range:
-                    return STATUS_FAILED
-                mode = 'ab'
-            elif status == 200:
-                mode = 'wb'
-                resume_byte = 0
-            else:
-                return STATUS_FAILED
-            length = headers.get('Content-Length')
-            if length is not None and int(length) != expected - resume_byte:
-                return STATUS_FAILED
 
-            with open(filepath, mode) as f:
-                downloaded = resume_byte
-                start_time = time.monotonic()
-                last_up = start_time - 1
-                while True:
-                    chunk = response.read(BUFFER_SIZE)
-                    if not chunk:
+def run_download(path, rows, mirror, awake=False, *, allow_low_space=False, interactive=False):
+    with library_lock(path):
+        needed, free = space(path, rows)
+        print(f"Catalog: {len(rows)} selected | Estimated additional: {format_size(needed)} | Free: {format_size(free)}")
+        if needed > free and not allow_low_space:
+            warning = "Low disk space for this selection."
+            if not interactive:
+                raise ManagerError(warning + " Choose fewer tables, free space, or explicitly use --allow-low-space.")
+            if prompt(warning + " Continue anyway? [y/N]: ", "n").lower() != "y":
+                raise Back()
+        if mirror == "sesse":
+            print("Sesse uses HTTP. All files must match the bundled Lichess SHA-256 before installation.")
+        downloaded = existing = failed = consecutive = 0
+        with keep_awake(awake) as state:
+            print(f"Sleep prevention: {state}")
+            for idx, t in enumerate(rows, 1):
+                print(f"[{idx}/{len(rows)}] {t.name}", flush=True)
+                try:
+                    result = fetch(t, path / t.folder, mirror, progress=show_progress, checking=show_hashing)
+                except (ManagerError, OSError) as exc:
+                    print(f"    FAILED: {exc}")
+                    failed += 1
+                    consecutive += 1
+                    if consecutive == 3 and idx < len(rows):
+                        print("Stopped after three consecutive failures. Check storage or try the other mirror.")
                         break
-                    if downloaded + len(chunk) > expected:
-                        return STATUS_FAILED
-                    f.write(chunk)
-                    downloaded += len(chunk)
-                    now = time.monotonic()
-                    if now - last_up > 0.25:
-                        speed = (downloaded - resume_byte) / max(now - start_time, 0.001)
-                        sys.stdout.write(f"\r    Downloading... {downloaded / expected:.1%} @ {format_size(speed)}/s   ")
-                        sys.stdout.flush()
-                        last_up = now
-                f.flush()
-                os.fsync(f.fileno())
-        if not table_is_complete(filepath, expected):
-            return STATUS_FAILED
-        print(f"\r    {Colors.GREEN}[OK] Download Complete.{Colors.RESET}                              ")
-        return STATUS_DOWNLOADED
-    except Exception:
-        return STATUS_FAILED
+                else:
+                    print("    " + ("Existing, SHA-256 verified." if result == "existing" else "Installed, SHA-256 verified."))
+                    existing += result == "existing"
+                    downloaded += result == "downloaded"
+                    consecutive = 0
+        unattempted = len(rows) - existing - downloaded - failed
+        print(f"Downloaded: {downloaded} | Existing verified: {existing} | Failed: {failed} | Not attempted: {unattempted}")
+        if failed or unattempted:
+            print("Download incomplete. Rerun to retry.")
+            return 1
+        print("All selected files verified.")
+        return 0
 
 
-def get_config(pieces, mirror):
-    is_deep = False; urls = ("", "")
-    if 3 in pieces:
-        urls = ("https://tablebase.lichess.ovh/tables/standard/3-4-5-wdl/", "https://tablebase.lichess.ovh/tables/standard/3-4-5-dtz/") if mirror=='1' else ("http://tablebase.sesse.net/syzygy/3-4-5/", "http://tablebase.sesse.net/syzygy/3-4-5/")
-    elif 6 in pieces:
-        urls = ("https://tablebase.lichess.ovh/tables/standard/6-wdl/", "https://tablebase.lichess.ovh/tables/standard/6-dtz/") if mirror=='1' else ("http://tablebase.sesse.net/syzygy/6-WDL/", "http://tablebase.sesse.net/syzygy/6-DTZ/")
-    elif 7 in pieces:
-        urls = ("https://tablebase.lichess.ovh/tables/standard/7/", "https://tablebase.lichess.ovh/tables/standard/7/") if mirror=='1' else ("http://tablebase.sesse.net/syzygy/7-WDL/", "http://tablebase.sesse.net/syzygy/7-DTZ/")
-        if mirror=='1': is_deep = True
-    return urls, is_deep
+def run_verify(path, rows):
+    print(f"Checking {len(rows)} expected files offline against the built-in SHA-256 catalog.")
+    result = verify(path, rows, checking=show_hashing)
+    print(f"Verified copies: {result.valid} | Missing: {result.missing} | Partial: {result.partial} | "
+          f"Invalid: {result.invalid} | Unchecked: {result.unchecked} | Extra copies: {result.duplicates}")
+    print("All selected files verified." if result.ok else "Verification incomplete or failed.")
+    return 0 if result.ok else 1
 
-def run_download(base_path, do_wdl, do_dtz, grp, mirror, context):
-    print_header(f"DOWNLOADING {grp}-PIECE", context)
-    urls, is_deep = get_config(grp, mirror)
-    print(f"{Colors.YELLOW} 1. Indexing server...{Colors.RESET}")
-    
-    suffix = "345" if 3 in grp else str(grp[0])
-    queue = []
-    try:
-        def queue_files(url, ext, folder_suffix):
-            folder_name = f"Syzygy{suffix}{folder_suffix}"
-            target_dir = os.path.join(base_path, folder_name)
-            if not os.path.exists(target_dir): os.makedirs(target_dir)
-            c = 0
-            for full_url, fname in get_server_files_generator(url, ext, is_deep):
-                queue.append((full_url, os.path.join(target_dir, fname))); c += 1
-            return c
 
-        found = 0
-        if do_wdl: found += queue_files(urls[0], '.rtbw', "WDL")
-        if do_dtz: found += queue_files(urls[1], '.rtbz', "DTZ")
-        if found == 0: raise NetworkError("No files found on server.")
-    except NetworkError as e: raise e
-
-    queue.sort(key=lambda x: os.path.basename(x[1])) # Canonical Sort
-    print(f"{Colors.GREEN}    Index successfully retrieved: {len(queue)} files.{Colors.RESET}")
-    print(f"\n{Colors.CYAN} 2. Processing (Smart Resume Active)...{Colors.RESET}")
-
-    count = len(queue); skipped = 0; downloaded = 0; failed = 0
-    for i, (url, fpath) in enumerate(queue):
-        fname = os.path.basename(fpath)
-        
-        sys.stdout.write(f"\r{' '*60}\r")
-        print(f"{Colors.YELLOW} [{i+1}/{count}] {fname}{Colors.RESET}")
-        
-        success = False
-        for attempt in range(3):
-            status = download_file(url, fpath)
-            if status == STATUS_DOWNLOADED: downloaded += 1; success = True; break
-            elif status == STATUS_SKIPPED: skipped += 1; success = True; break
-            print(f"{Colors.RED}    Connection failed. Retrying... ({attempt+1}/3){Colors.RESET}")
-            time.sleep(2)
-        if not success:
-            failed += 1
-            print(f"{Colors.RED}    [FAILED] File not complete.{Colors.RESET}")
-
-    print(f"\n{Colors.CYAN}--------------------------------------------------------{Colors.RESET}")
-    print(f" {Colors.WHITE}SESSION SUMMARY: Total {count} | {Colors.GREEN}Verified {skipped}{Colors.RESET} | {Colors.YELLOW}Downloaded {downloaded}{Colors.RESET} | Failed {failed}")
-    print(f"{Colors.CYAN}--------------------------------------------------------{Colors.RESET}")
-    return failed
-
-def run_verify(target_path, check_wdl, check_dtz, mode_pieces, mirror, context):
-    print_header("INTEGRITY CHECK", context)
-    if not os.path.exists(target_path): 
-        print(f"\n{Colors.RED} [!] Error: Folder does not exist.{Colors.RESET}")
-        smart_input("\nPress Enter...", "", False); return
-
-    print(f"{Colors.YELLOW} [1/3] Indexing server files...{Colors.RESET}")
-    server_files = {}; groups = []
-    if 3 in mode_pieces: groups.append([3,4,5])
-    if 6 in mode_pieces: groups.append([6])
-    if 7 in mode_pieces: groups.append([7])
-    
-    for grp in groups:
-        urls, is_deep = get_config(grp, mirror)
-        sys.stdout.write(f"    Scanning {grp}-piece...")
-        sys.stdout.flush()
-        if check_wdl:
-            for url, f in get_server_files_generator(urls[0], '.rtbw', is_deep): server_files[f] = url
-        if check_dtz:
-            for url, f in get_server_files_generator(urls[1], '.rtbz', is_deep): server_files[f] = url
-        sys.stdout.write(f"\r{' '*30}\r")
-    
-    server_set = set(server_files)
-    if not server_set: raise NetworkError("Server index empty.")
-    print(f"    {Colors.GREEN}Server Index: {len(server_set)} files known.{Colors.RESET}")
-
-    print(f"\n{Colors.YELLOW} [2/3] Checking local drive...{Colors.RESET}")
-    local_set = set(); verify_list = []
-    for root, _, files in os.walk(target_path):
-        for f in files:
-            if f in server_set: local_set.add(f); verify_list.append(os.path.join(root, f))
-    
-    missing = server_set - local_set
-    if missing:
-        print(f"{Colors.RED}    MISSING: {len(missing)} files.{Colors.RESET}")
-        for m in sorted(list(missing))[:5]: print(f"     - {m}")
-        if len(missing) > 5: print("     ... and others.")
-    else: print(f"{Colors.GREEN}    File count matches.{Colors.RESET}")
-
-    print(f"\n{Colors.YELLOW} [3/3] Checking file sizes and headers...{Colors.RESET}")
-    corrupt = 0; unchecked = 0; total = len(verify_list)
-    for i, f in enumerate(verify_list):
-        if i % 100 == 0: sys.stdout.write(f"\r    Progress: {int(i/total*100)}%")
-        name = os.path.basename(f)
+def wizard(tables, operation):
+    # Walk back one screen, not to the start. Donation returns to the same prompt.
+    fields = ["group", "mirror", "path", "kind", "material", "awake"] if operation == "download" else ["group", "path", "kind", "material"]
+    values = {}
+    i = 0
+    while i < len(fields):
+        field = fields[i]
+        context = [operation.title()] + [f"{k.title()}: {values[k]}" for k in fields[:i]]
         try:
-            expected = remote_size(server_files[name])
-        except (OSError, ValueError, NetworkError):
-            print(f"\n{Colors.YELLOW}    [?] Could not verify remote size: {name}{Colors.RESET}")
-            unchecked += 1
-            continue
-        try:
-            valid = table_is_complete(f, expected)
-        except OSError:
-            valid = False
-        if not valid:
-            print(f"\n{Colors.RED}    [X] Size or header mismatch: {name}{Colors.RESET}")
-            corrupt += 1
-    print(f"\n    Verified: {total - corrupt - unchecked} | Missing: {len(missing)} | Invalid: {corrupt} | Unchecked: {unchecked}")
-    print_donation_msg(); smart_input("\nPress Enter to return...", "", False)
+            if field == "group":
+                value = (*GROUPS, "all")[choose("SELECT GENERATION", ("3-4-5 pieces", "6 pieces", "7 pieces", "All (3-7)"), context)]
+            elif field == "mirror":
+                value = ("lichess", "sesse")[choose("SELECT MIRROR", ("Lichess (HTTPS)", "Sesse (HTTP backup)"), context)]
+            elif field == "path":
+                header("STORAGE PATH", context)
+                raw = prompt("Folder (B: back, D: donate, Q: quit): ")
+                if not raw:
+                    print("Please enter a folder path.")
+                    continue
+                if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ('"', "'"):
+                    raw = raw[1:-1]
+                if not raw.strip():
+                    continue
+                value = Path(raw).expanduser()
+            elif field == "kind":
+                value = ("both", "wdl", "dtz")[choose("TABLE TYPES", ("Both (WDL + DTZ)", "WDL only", "DTZ only"), context)]
+            elif field == "material":
+                header("OPTIONAL ENDGAME FILTER", context)
+                value = prompt("Material (e.g. KQvK), or Enter for all: ")
+                try:
+                    select(tables, values["group"], values["kind"], value)
+                except ManagerError as exc:
+                    print(exc)
+                    continue
+            else:
+                value = (True, False)[choose("SLEEP PREVENTION", ("Keep awake during download", "Disabled"), context)]
+            values[field] = value
+            i += 1
+        except Back:
+            if i == 0:
+                return
+            i -= 1
+        except Donate:
+            donation()
+    selected = select(tables, values["group"], values["kind"], values["material"])
+    if operation == "download":
+        run_download(values["path"], selected, values["mirror"], values["awake"], interactive=True)
+    else:
+        run_verify(values["path"], selected)
+    print("Press D to support the project.")
+    prompt("Press Enter to return: ")
 
-# --- MAIN MENU ---
-def main():
-    set_terminal_title(f"{PROGRAM_NAME} {VERSION}")
-    
-    # START THREAD: This prevents the 5-second blocking!
-    update_thread = threading.Thread(target=check_for_updates_thread, daemon=True)
-    update_thread.start()
-    
+
+def menu(tables, *, updates=True):
+    if tty():
+        if os.name == "nt":
+            os.system("")  # Enable virtual terminal sequences on compatible consoles.
+        print(f"\033]2;SYZYGY MANAGER {VERSION}\007", end="")
+    if updates:
+        threading.Thread(target=check_updates, daemon=True).start()
     while True:
-        context = {} 
         try:
-            print_header("MAIN MENU")
-            
-            # Non-blocking notification
-            if NEW_UPDATE_VERSION:
-                print(f"{Colors.YELLOW} [!] UPDATE AVAILABLE: v{NEW_UPDATE_VERSION} is out!{Colors.RESET}")
-                print(f"     Download at: {GITHUB_URL}\n")
-            
-            print(f"{Colors.YELLOW} Operation:{Colors.RESET}")
-            print(f"{Colors.GREEN}   [1] Download / Resume{Colors.RESET}")
-            print(f"{Colors.CYAN}   [2] Verify Integrity{Colors.RESET}")
-            print(f"\n{Colors.RED}   [Q] Quit{Colors.RESET}    {Colors.YELLOW}[D] Donate{Colors.RESET}")
-            
-            op = get_valid_input("\n Choice: ", ['1', '2', 'q', 'd'], "1", False)
-            if op.lower() == 'q': sys.exit()
-            if op.lower() == 'd': show_donate(); continue
+            note = (f"New release: {NEW_VERSION}  {PROJECT}/releases/latest",) if NEW_VERSION else ()
+            op = choose("MAIN MENU", ("Download / Resume", "Verify integrity (offline SHA-256)"), note)
+            wizard(tables, ("download", "verify")[op])
+        except Donate:
+            donation()
+        except Back:
+            pass
+        except (ManagerError, OSError) as e:
+            print(f"ERROR: {e}")
+            try:
+                prompt("Press Enter to return: ")
+            except Donate:
+                donation()
+            except Back:
+                pass
 
-            op_map = {'1': 'Download / Resume', '2': 'Verify Integrity'}
-            context['OPERATION'] = op_map.get(op)
 
-            print_header("SELECT GENERATION", context)
-            print(f"{Colors.GREEN}   [1] 3-4-5 Piece [~1 GB]{Colors.RESET}")
-            print(f"{Colors.CYAN}   [2] 6 Piece     [~150 GB]{Colors.RESET}")
-            print(f"{Colors.CYAN}   [3] 7 Piece     [~17 TB]{Colors.RESET}")
-            print(f"{Colors.CYAN}   [4] All         [~17.2 TB]{Colors.RESET}")
-            print(f"\n{Colors.RED}   [Q] Quit    [B] Back{Colors.RESET}    {Colors.YELLOW}[D] Donate{Colors.RESET}")
-            tb = get_valid_input("\n Choice: ", ['1', '2', '3', '4', 'q', 'b', 'd'], "1")
-            tb_map = {'1': '3-4-5 Piece', '2': '6 Piece', '3': '7 Piece', '4': 'All (Complete)'}
-            context['GENERATION'] = tb_map.get(tb)
-            
-            queues = []
-            if tb == '1': queues = [[3,4,5]]
-            elif tb == '2': queues = [[6]]
-            elif tb == '3': queues = [[7]]
-            elif tb == '4': queues = [[3,4,5], [6], [7]]
+def parser():
+    p = argparse.ArgumentParser(description="Syzygy Tablebase Manager. With no command, open the interactive menu.")
+    p.add_argument("-V", "--version", action="version", version=f"Syzygy Manager {VERSION}")
+    p.add_argument("--no-update", action="store_true", help="Disable the optional menu update notification.")
+    sub = p.add_subparsers(dest="command")
+    for action in ("download", "verify", "catalog"):
+        s = sub.add_parser(action)
+        if action != "catalog":
+            s.add_argument("--path", type=Path, required=True, help="Library folder")
+        s.add_argument("--pieces", choices=(*GROUPS, "all"), default="all" if action == "catalog" else "345")
+        s.add_argument("--type", choices=(*KINDS, "both"), default="both", dest="kind")
+        s.add_argument("--material", help="One exact material name, for example KQvK")
+        if action == "download":
+            s.add_argument("--mirror", choices=("lichess", "sesse"), default="lichess")
+            s.add_argument("--keep-awake", action="store_true")
+            s.add_argument("--allow-low-space", action="store_true")
+        if action == "catalog":
+            s.add_argument("--list", action="store_true", help="List every selected file, its bytes and SHA-256")
+    return p
 
-            print_header("SELECT MIRROR", context)
-            print(f"{Colors.GREEN}   [1] Lichess (Global / Fastest){Colors.RESET}")
-            print(f"{Colors.CYAN}   [2] Sesse (Backup Mirror){Colors.RESET}")
-            print(f"\n{Colors.RED}   [Q] Quit    [B] Back{Colors.RESET}    {Colors.YELLOW}[D] Donate{Colors.RESET}")
-            mirror = get_valid_input("\n Choice: ", ['1', '2', 'q', 'b', 'd'], "1")
-            context['MIRROR'] = 'Lichess' if mirror == '1' else 'Sesse'
 
-            print_header("STORAGE PATH", context)
-            print(f"{Colors.YELLOW} Enter the folder where you want to save the files:{Colors.RESET}")
-            path = smart_input(f"\n Path: ", "").strip('"').strip("'")
-            if not path: continue
-            context['SAVE PATH'] = path
+def main(args=None):
+    options = parser().parse_args(args)
+    try:
+        tables = load_catalog()
+        if options.command is None:
+            menu(tables, updates=not options.no_update)
+            return 0
+        rows = select(tables, options.pieces, options.kind, options.material)
+        if options.command == "catalog":
+            print(f"{len(rows)} files | {sum(t.size for t in rows)} bytes")
+            if options.list:
+                for t in rows:
+                    print(t.name, t.size, t.digest, sep="\t")
+            return 0
+        if options.command == "download":
+            return run_download(options.path.expanduser(), rows, options.mirror, options.keep_awake,
+                                allow_low_space=options.allow_low_space)
+        return run_verify(options.path.expanduser(), rows)
+    except Quit:
+        return 0
+    except KeyboardInterrupt:
+        print("\nInterrupted. Unfinished downloads remain resumable.", file=sys.stderr)
+        return 130
+    except (OSError, ManagerError, ValueError) as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 1
 
-            if op == '2': 
-                run_verify(path, True, True, [x for q in queues for x in q], mirror, context)
-                continue
 
-            print_header("DOWNLOAD OPTIONS", context)
-            print(f"{Colors.GREEN}   [1] Both (WDL + DTZ){Colors.RESET}")
-            print(f"{Colors.CYAN}   [2] WDL Only{Colors.RESET}")
-            print(f"{Colors.CYAN}   [3] DTZ Only{Colors.RESET}")
-            print(f"\n{Colors.RED}   [Q] Quit    [B] Back{Colors.RESET}    {Colors.YELLOW}[D] Donate{Colors.RESET}")
-            ftype = get_valid_input("\n Choice: ", ['1', '2', '3', 'q', 'b', 'd'], "1")
-            ftype_map = {'1': 'Both (WDL + DTZ)', '2': 'WDL Only', '3': 'DTZ Only'}
-            context['DOWNLOAD OPTIONS'] = ftype_map.get(ftype)
-            check_disk_space(path, tb, ftype)
-            do_w = ftype in ['1', '2']; do_d = ftype in ['1', '3']
-
-            print_header("SLEEP PREVENTION", context)
-            print(f"{Colors.GREEN}   [1] Yes (Keep Awake){Colors.RESET}")
-            print(f"{Colors.CYAN}   [2] No{Colors.RESET}")
-            print(f"\n{Colors.RED}   [Q] Quit    [B] Back{Colors.RESET}    {Colors.YELLOW}[D] Donate{Colors.RESET}")
-            slp = get_valid_input("\n Choice: ", ['1', '2', 'q', 'b', 'd'], "1")
-            if slp == '1': prevent_sleep(); context['SLEEP PREVENTION'] = 'Active'
-            else: context['SLEEP PREVENTION'] = 'Disabled'
-
-            failed = sum(run_download(path, do_w, do_d, q, mirror, context) for q in queues)
-            print(f"\nFinished with {failed} failed file(s)." if failed else "\nAll downloads complete.")
-            print_donation_msg(); smart_input("Press Enter to return...", "", False)
-
-        except NetworkError as e:
-            print(f"\n{Colors.RED}[!] NETWORK ERROR: {e}{Colors.RESET}")
-            smart_input("\nPress Enter...", "", False)
-        except (BackException, CleanExit):
-            if isinstance(sys.exc_info()[1], CleanExit): sys.exit()
-            continue
-        except DonateException: show_donate(); continue
-        except KeyboardInterrupt: sys.exit()
-        except Exception: 
-            traceback.print_exc(); input(f"\n{Colors.RED}[CRASH] Press Enter...{Colors.RESET}"); sys.exit()
-
-if __name__ == "__main__": main()
+if __name__ == "__main__":
+    sys.exit(main())

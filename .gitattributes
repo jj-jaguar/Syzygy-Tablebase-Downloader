@@ -1,0 +1,2 @@
+# Digest-pinned data files must have identical bytes on Windows.
+data/*.tsv text eol=lf
