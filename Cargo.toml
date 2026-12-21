@@ -1,0 +1,51 @@
+[package]
+name = "syzygy-manager"
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "Verified, resumable standard Syzygy chess endgame tablebase manager"
+repository = "https://github.com/jj-jaguar/Syzygy-Tablebase-Downloader"
+default-run = "syzygy"
+build = "build.rs"
+
+[features]
+default = []
+desktop = ["dep:iced", "dep:rfd", "dep:png"]
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+ctrlc = "3.4"
+fs2 = "0.4.3"
+serde_json = "1"
+sha2 = "0.10.9"
+thiserror = "2"
+png = { version = "0.18", optional = true }
+ureq = { version = "2.12.1", default-features = false, features = ["tls", "native-certs", "proxy-from-env"] }
+iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "x11", "wayland", "tokio", "fira-sans"], optional = true }
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+rfd = { version = "0.15.4", default-features = false, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Power", "Win32_Storage_FileSystem", "Win32_Foundation"] }
+
+[build-dependencies]
+winresource = "0.1.23"
+
+[dev-dependencies]
+base64 = "0.22.1"
+tempfile = "3.20"
+
+[[bin]]
+name = "syzygy"
+path = "src/bin/syzygy.rs"
+
+[[bin]]
+name = "syzygy-gui"
+path = "src/bin/syzygy-gui.rs"
+required-features = ["desktop"]
+
+[profile.release]
+opt-level = 2
+strip = "symbols"

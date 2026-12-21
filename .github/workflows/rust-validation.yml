@@ -1,0 +1,121 @@
+name: Rust v2.0 validation
+'on':
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '**.rs'
+      - 'Cargo.*'
+      - 'packaging/**'
+      - 'data/**'
+      - 'tests/**'
+      - 'tools/**'
+      - 'third-party/**'
+      - 'logo.ico'
+      - '.gitattributes'
+      - '.github/workflows/rust-validation.yml'
+  push:
+    branches: ['**']
+    paths:
+      - '**.rs'
+      - 'Cargo.*'
+      - 'packaging/**'
+      - 'data/**'
+      - 'tests/**'
+      - 'tools/**'
+      - 'third-party/**'
+      - 'logo.ico'
+      - '.gitattributes'
+      - '.github/workflows/rust-validation.yml'
+
+# This workflow cannot push tags, branches, release assets or releases.
+permissions:
+  contents: read
+
+jobs:
+  source:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: cargo +stable fmt --all -- --check
+      - run: cargo +stable test --locked --all-features
+      - run: cargo +stable clippy --locked --all-targets --all-features -- -D warnings
+
+  linux-desktop:
+    needs: source
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: sudo apt-get update && sudo apt-get install -y xvfb xauth libxkbcommon-x11-0
+      - run: cargo +stable build --locked --release --features desktop --bins
+      - name: Test the actual native desktop on an X display
+        run: xvfb-run -a -s '-screen 0 1450x1050x24 -dpi 96' python tools/smoke_desktop.py --exe target/release/syzygy-gui --evidence desktop-linux
+      - name: Check both live mirrors for an example in each generation
+        run: python tools/smoke_rust_live.py --exe target/release/syzygy
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: syzygy-linux-desktop-evidence
+          path: desktop-linux
+          if-no-files-found: warn
+
+  windows-candidate:
+    needs: [source, linux-desktop]
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+      - run: cargo +stable build --locked --release --features desktop --target x86_64-pc-windows-msvc --bins
+      - name: Stage portable files (no install or elevation)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory portable | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/syzygy-gui.exe 'portable/Syzygy Manager.exe'
+          Copy-Item target/x86_64-pc-windows-msvc/release/syzygy.exe portable/
+          Copy-Item README.md, LICENSE, docs/RELEASE-NOTES.md portable/
+          Copy-Item third-party portable/ -Recurse
+      - name: Include dependency notices
+        run: python tools/collect_rust_notices.py --target x86_64-pc-windows-msvc --out portable/third-party
+      - name: Validate the staged GUI executable in its actual native window
+        run: python tools/smoke_desktop.py --exe 'portable/Syzygy Manager.exe' --evidence desktop-windows
+      - name: Validate the staged CLI against both real mirrors
+        run: python tools/smoke_rust_live.py --exe portable/syzygy.exe --smallest-only
+      - name: Zip and hash the same binaries that were tested
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory candidate | Out-Null
+          $files = 'Syzygy Manager.exe', 'syzygy.exe'
+          foreach ($file in $files) {
+            $digest = (Get-FileHash "portable/$file" -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$digest  $file" | Add-Content portable/SHA256SUMS.txt -Encoding ascii
+          }
+          $zip = 'Syzygy-Manager-v2.0-Windows-x64.zip'
+          Compress-Archive -Path 'portable/*' -DestinationPath "candidate/$zip"
+          $hash = (Get-FileHash "candidate/$zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $zip" | Set-Content candidate/SHA256SUMS.txt -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: syzygy-windows-desktop-evidence
+          path: desktop-windows
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        with:
+          name: syzygy-manager-v2.0-windows-x64-tested
+          path: candidate/
+          if-no-files-found: error
